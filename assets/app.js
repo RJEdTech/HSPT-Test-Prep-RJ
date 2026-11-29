@@ -274,12 +274,22 @@ const HSPT = (() => {
    *   seconds      optional time limit; calls onTimeUp when it runs out
    *   onDone(res)  called with {total, correct, answers[], byTopic{}, bySection{}}
    *   label        text for the status bar
+   *   start        optional {i, picks, timeLeft} to resume a section where it stopped (Nov 29, 2026)
+   *   onProgress(s) optional; called with {i, picks, timeLeft} after every answer, move and timer tick,
+   *                so a long test can be saved and resumed after a reload
    */
   function run(opts) {
     const { mount, questions, mode = 'practice', passages = null, label = '' } = opts;
     let i = 0, answered = false;
     const picks = new Array(questions.length).fill(null);
     let timeLeft = opts.seconds || null, timerId = null;
+    if (opts.start) {
+      const s = opts.start;
+      if (Array.isArray(s.picks)) s.picks.forEach((p, n) => { if (n < picks.length) picks[n] = p; });
+      if (Number.isInteger(s.i)) i = Math.max(0, Math.min(questions.length - 1, s.i));
+      if (timeLeft && Number.isFinite(s.timeLeft)) timeLeft = Math.max(1, Math.min(timeLeft, Math.round(s.timeLeft)));
+    }
+    const report = () => { if (opts.onProgress) opts.onProgress({ i, picks: picks.slice(), timeLeft }); };
     let elapsed = 0, elapsedId = null;
     const startedAt = Date.now();
 
@@ -303,7 +313,8 @@ const HSPT = (() => {
           t.textContent = fmtTime(timeLeft);
           t.classList.toggle('warn', timeLeft <= 60);
         }
-        if (timeLeft <= 0) { clearInterval(timerId); finish(); }
+        if (timeLeft <= 0) { clearInterval(timerId); finish(); return; }
+        report();
       };
       $('.timer').textContent = fmtTime(timeLeft);
       timerId = setInterval(tick, 1000);
@@ -372,7 +383,7 @@ const HSPT = (() => {
       const skip = body.querySelector('.skip');
       if (skip) skip.addEventListener('click', () => { picks[i] = null; advance(); });
       const back = body.querySelector('.back');
-      if (back) back.addEventListener('click', () => { i--; draw(); window.scrollTo(0, 0); });
+      if (back) back.addEventListener('click', () => { i--; draw(); report(); window.scrollTo(0, 0); });
 
       if (picks[i] !== null && mode === 'test') {
         const b = body.querySelector(`.choice[data-n="${picks[i]}"]`);
@@ -387,6 +398,7 @@ const HSPT = (() => {
 
       if (mode === 'test') {
         btns.forEach(b => b.classList.toggle('picked', Number(b.dataset.n) === n));
+        report();
         return;
       }
 
@@ -413,7 +425,7 @@ const HSPT = (() => {
 
     function advance() {
       if (i === questions.length - 1) return finish();
-      i++; draw(); window.scrollTo(0, 0);
+      i++; draw(); report(); window.scrollTo(0, 0);
     }
 
     function finish() {

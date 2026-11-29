@@ -84,7 +84,7 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js"></script>
-<script src="assets/app.js?v=2026-09-05"></script>
+<script src="assets/app.js?v=2026-11-29"></script>
 <script>
 HSPT.chrome('mock.html');
 const $ = s => document.querySelector(s);
@@ -104,7 +104,46 @@ $('#plan').innerHTML = PLAN.map(p =>
 ).join('') + `<tr><td><b>Total</b></td><td class="num"><b>${PLAN.reduce((a, p) => a + p.n, 0)}</b></td>
   <td class="num"><b>${PLAN.reduce((a, p) => a + p.mins, 0)} min</b></td></tr>`;
 
-let built = [], idx = 0, all = [], passages = null;
+let built = [], idx = 0, all = [], passages = null, donePicks = [], inTest = false;
+
+/* Save and resume (Nov 29, 2026). The full test runs over two hours, and a reload (a refresh, the laptop
+   sleeping, a mis-click, the school filter redirecting the page) used to throw every answer away and send
+   the student back to "Begin the test". Progress is now kept in this browser after every answer and every
+   few seconds of the timer, and the start page offers to pick up where the student left off. */
+/* Two keys: the drawn questions are saved once per test (large); the small progress record is saved on
+   every answer, move and timer tick. */
+const SAVE_KEY = 'hspt-mock-progress', SAVE_Q_KEY = 'hspt-mock-questions', SAVE_MAX_HOURS = 48;
+function saveQuestions() {
+  try { localStorage.setItem(SAVE_Q_KEY, JSON.stringify(built)); }
+  catch (e) { /* storage full or blocked: the test still works, it just cannot resume */ }
+}
+function saveProgress(cur) {
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify({ v: 1, at: Date.now(), idx, donePicks, cur: cur || null })); }
+  catch (e) {}
+}
+function loadProgress() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (s) s.built = JSON.parse(localStorage.getItem(SAVE_Q_KEY) || 'null');
+    if (!s || s.v !== 1 || !Array.isArray(s.built) || s.built.length !== PLAN.length) return null;
+    if (Date.now() - s.at > SAVE_MAX_HOURS * 3600e3) { clearProgress(); return null; }
+    if (!Number.isInteger(s.idx) || s.idx < 0 || s.idx >= PLAN.length) return null;
+    return s;
+  } catch (e) { return null; }
+}
+function clearProgress() { try { localStorage.removeItem(SAVE_KEY); localStorage.removeItem(SAVE_Q_KEY); } catch (e) {} }
+function rebuildAll() {
+  all = [];
+  donePicks.forEach((picks, s) => built[s].forEach((q, n) => {
+    const pick = picks[n] ?? null;
+    all.push({ q, pick, correct: pick === q.answer });
+  }));
+}
+window.addEventListener('beforeunload', e => {
+  if (!inTest) return;
+  e.preventDefault();
+  e.returnValue = '';   // the browser shows its own "Leave site?" box
+});
 
 async function buildSection(spec) {
   const qs = await HSPT.section(spec.key);
@@ -116,8 +155,12 @@ async function start() {
   passages = await HSPT.passages();
   built = [];
   for (const spec of PLAN) built.push(await buildSection(spec));
-  idx = 0; all = [];
+  idx = 0; all = []; donePicks = [];
   $('#history').innerHTML = '';
+  $('#resume')?.remove();
+  inTest = true;
+  saveQuestions();
+  saveProgress(null);
   showBreak(true);
 }
 
@@ -142,8 +185,11 @@ function showBreak(first) {
   }
 }
 
-$('#bnext').addEventListener('click', () => {
+$('#bnext').addEventListener('click', () => runSection(null));
+
+function runSection(startState) {
   const spec = PLAN[idx];
+  inTest = true;
   $('#between').classList.add('hide');
   $('#quiz').classList.remove('hide');
   window.scrollTo(0, 0);
@@ -155,16 +201,22 @@ $('#bnext').addEventListener('click', () => {
     passages: spec.key === 'reading' ? passages : null,
     seconds: spec.mins * 60,
     label: HSPT.SECTIONS[spec.key].label,
+    start: startState,
+    onProgress: s => saveProgress(s),
     onDone: res => {
       all = all.concat(res.answers);
+      donePicks.push(res.answers.map(a => a.pick));
       idx++;
-      if (idx < PLAN.length) showBreak(false);
+      if (idx < PLAN.length) { saveProgress(null); showBreak(false); }
       else finishAll();
     }
   });
-});
+  saveProgress(startState || { i: 0, picks: [], timeLeft: spec.mins * 60 });
+}
 
 async function finishAll() {
+  inTest = false;
+  clearProgress();
   $('#quiz').classList.add('hide');
   $('#between').classList.add('hide');
   $('#done').classList.remove('hide');
@@ -236,6 +288,34 @@ function showError(e) {
   $('#setup').classList.remove('hide');
   $('#setup').insertAdjacentHTML('beforeend',
     `<div class="note"><p>The questions did not load. Refresh the page and try again — if it keeps happening, check your internet connection.</p></div>`);
+}
+
+/* An unfinished test in this browser? Offer to pick it up. */
+const saved = loadProgress();
+if (saved) {
+  const spec = PLAN[saved.idx], label = HSPT.SECTIONS[spec.key].label;
+  const left = saved.cur && Number.isFinite(saved.cur.timeLeft) ? Math.max(1, Math.round(saved.cur.timeLeft / 60)) : null;
+  const answeredHere = saved.cur && Array.isArray(saved.cur.picks) ? saved.cur.picks.filter(p => p !== null).length : 0;
+  const where = saved.cur
+    ? `Section ${saved.idx + 1} of ${PLAN.length} (${HSPT.esc(label)}): ${answeredHere} answered, about ${left} min left on its clock.`
+    : `Ready to start section ${saved.idx + 1} of ${PLAN.length} (${HSPT.esc(label)}).`;
+  $('#start').insertAdjacentHTML('beforebegin', `<div class="note" id="resume"><p><b>You have an unfinished practice test.</b>
+    ${where} Your answers so far are saved in this browser.</p>
+    <div class="btn-row"><button class="btn" id="resumebtn">Pick up where I left off</button></div></div>`);
+  $('#start').textContent = 'Start a new test instead';
+  $('#start').classList.add('plain');
+  $('#resumebtn').addEventListener('click', async () => {
+    try {
+      passages = await HSPT.passages();
+      built = saved.built; idx = saved.idx; donePicks = saved.donePicks || [];
+      rebuildAll();
+      $('#resume').remove();
+      $('#setup').classList.add('hide');
+      if (saved.cur) runSection(saved.cur);
+      else showBreak(idx === 0);
+      inTest = true;
+    } catch (e) { showError(e); }
+  });
 }
 
 const past = HSPT.results('mock');
